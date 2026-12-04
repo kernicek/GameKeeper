@@ -15336,3 +15336,186 @@ class CollectionListColumnsTests(TestCase):
         self.client.get("/", {"view": "list"})
         self.client.get("/", {"view": "grid"})
         self.assertEqual(self.client.get("/").context["filters"]["view"], "grid")
+
+
+SEARCH_XML = """<?xml version="1.0" encoding="utf-8"?>
+<items total="4" termsofuse="https://boardgamegeek.com/xmlapi/termsofuse">
+  <item type="boardgame" id="207830">
+    <name type="primary" value="Gaia Project"/>
+    <yearpublished value="2017"/>
+  </item>
+  <item type="boardgameexpansion" id="228552">
+    <name type="alternate" value="Gaia Alt"/>
+    <name type="primary" value="Gaia Project: Expansion"/>
+  </item>
+  <item type="boardgame" id="207830">
+    <name type="primary" value="Gaia Project (dupe)"/>
+  </item>
+  <item type="boardgame" id="1">
+    <name type="primary" value=" "/>
+  </item>
+</items>"""
+
+
+class BggSearchTests(SimpleTestCase):
+    """Issue #59: BggClient.search, parse_search and bgg_sync.search_bgg."""
+
+    def test_parse_search_dedupes_and_uses_primary_names(self):
+        from gamekeeper.bgg import parse_search
+        self.assertEqual(parse_search(SEARCH_XML), [
+            {"bgg_id": 207830, "name": "Gaia Project", "year": 2017,
+             "type": "boardgame"},
+            {"bgg_id": 228552, "name": "Gaia Project: Expansion", "year": None,
+             "type": "boardgameexpansion"},
+        ])
+
+    def test_search_gives_up_after_one_short_retry(self):
+        client = BggClient("", "", token="t")
+        response = mock.Mock(status_code=429)
+        with mock.patch.object(client.session, "get", return_value=response) as get, \
+                mock.patch("gamekeeper.bgg.time.sleep") as sleep:
+            with self.assertRaises(BggError):
+                client.search("gaia")
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    @override_settings(BGG_API_TOKEN="")
+    def test_search_bgg_without_token_explains(self):
+        from gamekeeper import bgg_sync
+        results, error = bgg_sync.search_bgg("gaia")
+        self.assertEqual(results, [])
+        self.assertIn("BGG API token", error)
+
+    @override_settings(BGG_API_TOKEN="tok")
+    def test_search_bgg_degrades_on_errors(self):
+        from gamekeeper import bgg_sync
+        for exc in (BggAuthError("401"), BggError("busy"),
+                    requests.ConnectionError("down")):
+            with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+                cls.return_value.search.side_effect = exc
+                results, error = bgg_sync.search_bgg("gaia")
+            self.assertEqual(results, [])
+            self.assertTrue(error)
+
+    @override_settings(BGG_API_TOKEN="tok")
+    def test_search_bgg_returns_results(self):
+        from gamekeeper import bgg_sync
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+            cls.return_value.search.return_value = SEARCH_XML
+            results, error = bgg_sync.search_bgg("gaia")
+        self.assertEqual(error, "")
+        self.assertEqual(len(results), 2)
+
+
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password",
+                   BGG_API_TOKEN="tok")
+class ProductBggImportViewTests(TestCase):
+    """Issue #59: inline BGG search + import on the product edit page."""
+
+    @classmethod
+    def setUpTestData(cls):
+        User = get_user_model()
+        cls.user = User.objects.create_user(username="kernicek", password="pass")
+        cls.other = User.objects.create_user(username="pavel", password="pass")
+        purchase = Purchase.objects.create(owner=cls.user, name="KS")
+        wave = Wave.objects.create(purchase=purchase, number=1)
+        cls.product = Product.objects.create(wave=wave, name="Core Box")
+        foreign = Purchase.objects.create(owner=cls.other, name="P")
+        foreign_wave = Wave.objects.create(purchase=foreign, number=1)
+        cls.foreign_product = Product.objects.create(wave=foreign_wave, name="X")
+
+    def setUp(self):
+        self.client.login(username="kernicek", password="pass")
+
+    def search(self, q, product=None):
+        product = product or self.product
+        return self.client.get(
+            reverse("product_bgg_search", args=[product.pk]), {"q": q})
+
+    def do_import(self, bgg_id, **extra):
+        return self.client.post(
+            reverse("product_bgg_import", args=[self.product.pk]),
+            {"bgg_id": bgg_id, **extra})
+
+    def test_edit_page_offers_the_import_panel(self):
+        response = self.client.get(f"/products/{self.product.pk}/edit/")
+        self.assertContains(response, "Import from BGG")
+        self.assertContains(response, 'id="product-game-field"')
+
+    def test_search_requires_ownership(self):
+        self.assertEqual(self.search("gaia", self.foreign_product).status_code, 404)
+
+    def test_import_requires_ownership(self):
+        response = self.client.post(
+            reverse("product_bgg_import", args=[self.foreign_product.pk]),
+            {"bgg_id": 1})
+        self.assertEqual(response.status_code, 404)
+
+    def test_short_query_makes_no_network_call(self):
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+            response = self.search("ga")
+        cls.assert_not_called()
+        self.assertContains(response, "at least 3 characters")
+
+    def test_id_or_url_shortcut_skips_search(self):
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+            r1 = self.search("207830")
+            r2 = self.search("https://boardgamegeek.com/boardgame/207830/gaia")
+        cls.assert_not_called()
+        self.assertContains(r1, "BGG #207830")
+        self.assertContains(r2, "BGG #207830")
+
+    def test_search_renders_results_and_marks_local_games(self):
+        game = Game.objects.create(name="Gaia Project")
+        BggLink.objects.create(game=game, bgg_id=207830, is_primary=True)
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+            cls.return_value.search.return_value = SEARCH_XML
+            response = self.search("gaia")
+        self.assertContains(response, "Gaia Project")
+        self.assertContains(response, "(2017)")
+        self.assertContains(response, "in library")
+        self.assertContains(response, "expansion")
+
+    @override_settings(BGG_API_TOKEN="")
+    def test_search_without_token_shows_explanation(self):
+        response = self.search("gaia")
+        self.assertContains(response, "BGG API token")
+
+    def test_import_creates_game_and_selects_it(self):
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as cls:
+            cls.return_value.get_things.return_value = THING_XML
+            cls.return_value.get_collection.return_value = EMPTY_COLLECTION_XML
+            cls.return_value.get_geekitem.return_value = BASE_GEEKITEM_JSON
+            cls.return_value.get_plays.return_value = EMPTY_PLAYS_XML
+            response = self.do_import(207830)
+        game = BggLink.objects.get(bgg_id=207830).game
+        self.assertContains(response, f'<option value="{game.pk}" selected>')
+        self.assertContains(response, "Imported")
+        self.product.refresh_from_db()
+        self.assertIsNone(self.product.game)  # not saved until the form is
+
+    def test_import_of_linked_id_selects_existing_game(self):
+        game = Game.objects.create(name="Gaia Project")
+        BggLink.objects.create(game=game, bgg_id=207830, is_primary=True)
+        response = self.do_import(207830)
+        self.assertContains(response, f'<option value="{game.pk}" selected>')
+        self.assertContains(response, "already in your library")
+        self.assertEqual(Game.objects.count(), 1)
+
+    def test_import_error_keeps_current_selection(self):
+        keep = Game.objects.create(name="Keep Me")
+        with mock.patch("gamekeeper.bgg_sync.create_game_from_bgg") as create:
+            create.return_value = bgg_sync_create_result(error="boom")
+            response = self.do_import(5, game=keep.pk)
+        self.assertContains(response, "boom")
+        self.assertContains(response, f'<option value="{keep.pk}" selected>')
+
+    def test_import_rejects_missing_id(self):
+        response = self.client.post(
+            reverse("product_bgg_import", args=[self.product.pk]), {})
+        self.assertContains(response, "Missing BGG id")
+
+
+def bgg_sync_create_result(**kwargs):
+    from gamekeeper.bgg_sync import CreateResult
+    return CreateResult(**kwargs)

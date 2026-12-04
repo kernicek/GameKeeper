@@ -84,6 +84,7 @@ class BggClient:
     LOGIN_URL = "https://boardgamegeek.com/login/api/v1"
     COLLECTION_URL = "https://boardgamegeek.com/xmlapi2/collection"
     THING_URL = "https://boardgamegeek.com/xmlapi2/thing"
+    SEARCH_URL = "https://boardgamegeek.com/xmlapi2/search"
     PLAYS_URL = "https://boardgamegeek.com/xmlapi2/plays"
     GEEKITEMS_URL = "https://boardgamegeek.com/api/geekitems"
     USER_CURRENT_URL = "https://boardgamegeek.com/api/users/current"
@@ -92,6 +93,9 @@ class BggClient:
     USER_AGENT = "GameKeeper/0.1 (personal collection tracker)"
     # 202-queued / 429 / 5xx retry delays (§8 retry-with-backoff).
     BACKOFF_DELAYS = (2, 5, 10, 20, 40, 60)
+    # Interactive lookups (name search) can't sit through BACKOFF_DELAYS' ~2
+    # minutes inside a web request: one short retry, then give up.
+    SEARCH_BACKOFF_DELAYS = (2,)
     RETRY_STATUSES = frozenset({202, 429, 500, 502, 503, 504})
 
     def __init__(self, username, password, token=""):
@@ -152,6 +156,20 @@ class BggClient:
         )
         if response.status_code == 401:
             raise BggAuthError("BGG refused the session on /thing (401).")
+        response.raise_for_status()
+        return response.text
+
+    def search(self, query):
+        """xmlapi2/search XML for boardgames and expansions matching `query`
+        (issue #59). Interactive, so it retries on SEARCH_BACKOFF_DELAYS only.
+        Raises BggAuthError on 401 like the other endpoints."""
+        response = self._get_with_backoff(
+            self.SEARCH_URL,
+            {"query": query, "type": "boardgame,boardgameexpansion"},
+            delays=self.SEARCH_BACKOFF_DELAYS,
+        )
+        if response.status_code == 401:
+            raise BggAuthError("BGG refused the session on /search (401).")
         response.raise_for_status()
         return response.text
 
@@ -235,9 +253,10 @@ class BggClient:
         response.raise_for_status()
         return response.text
 
-    def _get_with_backoff(self, url, params):
+    def _get_with_backoff(self, url, params, delays=None):
+        delays = self.BACKOFF_DELAYS if delays is None else delays
         response = self.session.get(url, params=params, timeout=60)
-        for delay in self.BACKOFF_DELAYS:
+        for delay in delays:
             if response.status_code not in self.RETRY_STATUSES:
                 return response
             time.sleep(delay)
@@ -245,7 +264,7 @@ class BggClient:
         if response.status_code in self.RETRY_STATUSES:
             raise BggError(
                 f"BGG kept answering {response.status_code} after "
-                f"{len(self.BACKOFF_DELAYS) + 1} attempts ({url})."
+                f"{len(delays) + 1} attempts ({url})."
             )
         return response
 
@@ -409,6 +428,31 @@ def parse_things(xml_text):
             data["bgg_rank"] = _boardgame_rank(ratings.find("ranks"))
         items[bgg_id] = data
     return items
+
+
+def parse_search(xml_text):
+    """xmlapi2/search -> [{"bgg_id", "name", "year", "type"}] (issue #59), in
+    BGG's order. Uses each item's primary name (first name as fallback) and
+    drops duplicate ids; `year` is None when BGG omits it."""
+    results, seen = [], set()
+    for element in ElementTree.fromstring(xml_text).iter("item"):
+        bgg_id = _to_int(element.get("id"))
+        if bgg_id is None or bgg_id in seen:
+            continue
+        names = element.findall("name")
+        primary = next((n for n in names if n.get("type") == "primary"),
+                       names[0] if names else None)
+        name = ((primary.get("value") if primary is not None else "") or "").strip()
+        if not name:
+            continue
+        seen.add(bgg_id)
+        results.append({
+            "bgg_id": bgg_id,
+            "name": name,
+            "year": _to_int(_attr_value(element, "yearpublished")),
+            "type": element.get("type") or "",
+        })
+    return results
 
 
 def parse_plays(xml_text):

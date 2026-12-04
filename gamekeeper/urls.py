@@ -62,6 +62,11 @@ urlpatterns = [
     # Issue #38: read-only item page, linked from the purchase edit table.
     path('products/<int:pk>/', views.product_detail, name='product_detail'),
     path('products/<int:pk>/edit/', views.product_edit, name='product_edit'),
+    # Issue #59: inline BGG name search + import on the item edit page.
+    path('products/<int:pk>/bgg-search/', views.product_bgg_search,
+         name='product_bgg_search'),
+    path('products/<int:pk>/bgg-import/', views.product_bgg_import,
+         name='product_bgg_import'),
     path('products/<int:pk>/convert/', views.product_convert,
          name='product_convert'),
     # Issue #186: pledge-level decision planner, scoped to one purchase.

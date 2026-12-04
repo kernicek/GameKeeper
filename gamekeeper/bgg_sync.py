@@ -31,7 +31,7 @@ from django.utils import timezone
 from gamekeeper.bgg import (
     BggAuthError, BggClient, BggError, parse_collection,
     parse_collection_error, parse_collection_status_flags, parse_geekitem,
-    parse_plays, parse_plays_error, parse_things,
+    parse_plays, parse_plays_error, parse_search, parse_things,
 )
 from gamekeeper.models import (
     BggLink, BggSyncDiff, Copy, Designer, Edition, Game, GameTag, Play,
@@ -147,6 +147,33 @@ def make_bgg_thing_client():
     if not token:
         return None
     return BggClient("", "", token=token)
+
+
+def search_bgg(query, user=None):
+    """Name search on BGG (issue #59) -> (results, error). `results` is
+    parse_search's list; `error` is a user-facing message (results empty then).
+    Never raises. Uses the instance-wide token client like /thing."""
+    client = make_bgg_thing_client()
+    if client is None:
+        how = (
+            "set BGG_API_TOKEN in .env (register an app at "
+            "boardgamegeek.com/applications)"
+            if getattr(user, "is_superuser", False)
+            else "ask the site admin to set one up"
+        )
+        return [], f"Searching BGG needs a BGG API token on this server — {how}."
+    try:
+        client.login()
+        return parse_search(client.search(query)), ""
+    except BggAuthError:
+        return [], "BGG rejected the API token."
+    except BggError as error:
+        return [], f"BGG is busy or unavailable, try again shortly ({error})"
+    except (requests.RequestException, ValueError) as error:
+        return [], f"BGG search failed: {error}"
+    except Exception as error:  # malformed XML etc. — keep the page alive
+        logger.warning("BGG search failed: %s", error)
+        return [], "BGG returned an unreadable response."
 
 
 # parse_things keys that are not Game fields — handled separately from the
