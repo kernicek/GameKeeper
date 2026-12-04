@@ -2831,6 +2831,28 @@ class PurchasesViewTests(TestCase):
         self.assertNotContains(response, "closes 1 Jan 2027")  # Done KS (fulfilled)
         self.assertNotContains(response, "closes 2 Feb 2027")  # Dead KS (passed)
 
+    def test_close_date_hidden_once_filled_out_and_closed(self):
+        # A filled-out PM past its close date says nothing new, so the note
+        # goes; it stays while the PM is open or the date is still ahead (#62).
+        today = timezone.localdate()
+        PM = Purchase.PledgeManagerStatus
+        for name, pm_status, close in (
+            ("Filled Closed", PM.FILLED_OUT, datetime.date(2026, 3, 3)),
+            ("Filled Future", PM.FILLED_OUT, today + datetime.timedelta(days=400)),
+            ("Sent Closed", PM.SENT_OUT, datetime.date(2026, 3, 4)),
+        ):
+            Purchase.objects.create(
+                owner=self.user, name=name, status=Purchase.Status.COMMITTED,
+                pledge_manager_status=pm_status, pledge_manager_close_date=close,
+            )
+        response = self.get()
+        rows = {row["purchase"].name: row for row in response.context["rows"]}
+        self.assertTrue(rows["Filled Closed"]["hide_close_date"])
+        self.assertFalse(rows["Filled Future"]["hide_close_date"])
+        self.assertFalse(rows["Sent Closed"]["hide_close_date"])
+        self.assertNotContains(response, "closes 3 Mar 2026")
+        self.assertContains(response, "closes 4 Mar 2026")
+
     def test_wave_progress_and_fulfilled_badge(self):
         response = self.get()
         self.assertContains(response, "1/2 arrived")
