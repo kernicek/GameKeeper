@@ -25,7 +25,14 @@
                             {{ row.purchase.name }}
                         </a>
                     </td>
-                    <td>{{ row.purchase.get_platform_display }}</td>
+                    <td>
+                        {% if row.purchase.campaign_url %}
+                        <a href="{{ row.purchase.campaign_url }}" target="_blank" rel="noopener"
+                           class="link-body-emphasis link-underline-opacity-0 link-underline-opacity-75-hover"
+                           title="Open campaign page">{{ row.purchase.get_platform_display }}
+                            <i class="bi bi-box-arrow-up-right small text-secondary" aria-hidden="true"></i></a>
+                        {% else %}{{ row.purchase.get_platform_display }}{% endif %}
+                    </td>
                     <td>
                         <span class="badge {% if row.purchase.status == 'committed' %}text-bg-success{% elif row.purchase.status == 'watching' %}text-bg-info{% elif row.purchase.status == 'refunded' %}text-bg-warning{% elif row.purchase.status == 'never_delivered' %}text-bg-danger{% else %}text-bg-secondary{% endif %}">
                             {{ row.purchase.get_status_display }}

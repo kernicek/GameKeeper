@@ -2789,6 +2789,16 @@ class PurchasesViewTests(TestCase):
             self.assertEqual(response.status_code, 302)
             self.assertIn("/accounts/login/", response["Location"])
 
+    def test_platform_cell_links_to_campaign_url(self):
+        # Only purchases with a campaign_url get a (new-tab) link (#63).
+        Purchase.objects.filter(pk=self.committed.pk).update(
+            campaign_url="https://example.com/campaign")
+        response = self.get()
+        self.assertContains(
+            response, 'href="https://example.com/campaign" target="_blank" '
+                      'rel="noopener"')
+        self.assertContains(response, "bi-box-arrow-up-right", count=1)
+
     def test_pipeline_order_and_owner_scoping(self):
         response = self.get()
         # Active purchases first by stage (committed-in-flight, placeholder,
