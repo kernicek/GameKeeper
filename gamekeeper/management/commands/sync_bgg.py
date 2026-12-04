@@ -560,7 +560,7 @@ class Command(BaseCommand):
             notes = purchase_notes.get(game.pk)
             note = (
                 "linked purchase: " + "; ".join(notes) if notes
-                else "no linked purchase — review (culled on BGG, or never added?)"
+                else "no linked purchase — review (removed from BGG, or never added?)"
             )
             self.missing_from_bgg.append((game, bgg_id, note))
 

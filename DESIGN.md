@@ -118,8 +118,9 @@ Three-layer spine: **Game → Edition → Copy**.
 - Owner (User), Edition, acquired date, **upgrade history** (e.g. owned Collector's → upgraded to Anniversary).
 - Personal: **excitement**, keep/curation fields (§11), upgrades/customizations (3D-printed insert,
   card dividers, 3D-printed accessories/other), **current location** (§9), sleeved status (§5).
-- **Archive**: `active | archived(reason ∈ {sold, gifted, lost, culled}, date)` — archived copies are
-  retained for reference, hidden from active views, still findable.
+- **Archive**: `active | archived(reason ∈ {sold, gifted, lost, returned}, date)` — archived copies are
+  retained for reference, hidden from active views, still findable. Culling is the *decision* to
+  get rid of a game, not a reason: the reason records how it actually left.
 - **Minis seam** (deferred module): a Copy can gain minis later without a schema rewrite.
 
 ### Relations & expansions

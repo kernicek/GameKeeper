@@ -1270,6 +1270,15 @@ def _curation_sort_column_context(sort):
     return context
 
 
+# Issue #5: how a culled copy actually left. "returned" is the loan-return
+# flow's reason, so it isn't offered here.
+CULL_ARCHIVE_REASONS = [
+    (Copy.ArchiveReason.SOLD.value, Copy.ArchiveReason.SOLD.label),
+    (Copy.ArchiveReason.GIFTED.value, Copy.ArchiveReason.GIFTED.label),
+    (Copy.ArchiveReason.LOST.value, Copy.ArchiveReason.LOST.label),
+]
+
+
 def _curation_context(user, data, frozen_order=None):
     """Cull table context for the given filter params (a GET or POST
     QueryDict — the edit endpoint hx-include's the filter form into its POST
@@ -1336,6 +1345,7 @@ def _curation_context(user, data, frozen_order=None):
         "total_count": total_count,
         "filters": filters,
         "keep_status_choices": Copy.KeepStatus.choices,
+        "archive_reasons": CULL_ARCHIVE_REASONS,
         "frozen_order": ",".join(str(c.pk) for c in copies),
         "sort": sort,
         "sort_columns": _curation_sort_column_context(sort),
@@ -1423,17 +1433,17 @@ def curation_edit(request, pk):
 def curation_archive(request, pk):
     """The §11 "cull this" endpoint of the curation lifecycle: archive the
     copy (DESIGN §4 — retained for reference, hidden from active views).
-    Reason defaults to culled, the reason this table exists; the others
-    (sold/gifted/lost) are accepted for completeness. Same owner/active 404
-    scoping and whole-table swap as curation_edit — the archived row simply
-    drops out of the re-rendered table."""
+    Culling is the decision, not how the game left (issue #5), so the reason
+    is required and must be how it actually went: sold/gifted/lost. Same
+    owner/active 404 scoping and whole-table swap as curation_edit — the
+    archived row simply drops out of the re-rendered table."""
     copy = get_object_or_404(
         Copy, pk=pk, owner=request.user,
         archive_status=Copy.ArchiveStatus.ACTIVE, is_borrowed_in=False,
     )
-    reason = request.POST.get("reason") or Copy.ArchiveReason.CULLED
-    if reason not in Copy.ArchiveReason.values:
-        return HttpResponseBadRequest("Unknown archive reason.")
+    reason = request.POST.get("reason", "")
+    if reason not in dict(CULL_ARCHIVE_REASONS):
+        return HttpResponseBadRequest("Pick sold, gifted or lost.")
     copy.archive_status = Copy.ArchiveStatus.ARCHIVED
     copy.archive_reason = reason
     copy.archive_date = timezone.localdate()

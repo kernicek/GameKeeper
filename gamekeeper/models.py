@@ -1312,7 +1312,6 @@ class Copy(models.Model):
         SOLD = "sold", "Sold"
         GIFTED = "gifted", "Gifted"
         LOST = "lost", "Lost"
-        CULLED = "culled", "Culled"
         RETURNED = "returned", "Returned to lender"
 
     owner = models.ForeignKey(

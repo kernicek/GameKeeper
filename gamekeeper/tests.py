@@ -2005,7 +2005,7 @@ class SyncDiffAcceptTests(TestCase):
         cls.newer_copy = Copy.objects.create(
             owner=cls.user, edition=cls.archived_edition,
             archive_status=Copy.ArchiveStatus.ARCHIVED,
-            archive_reason=Copy.ArchiveReason.CULLED,
+            archive_reason=Copy.ArchiveReason.GIFTED,
             archive_date=datetime.date(2024, 6, 1),
         )
         cls.archived_diff = BggSyncDiff.objects.create(
@@ -8257,19 +8257,22 @@ class CurationViewTests(TestCase):
 
     def test_prev_owned_rows_cull_as_sold(self):
         # §4 archive mapping: BGG already says the game left the collection,
-        # so that row's Cull button pre-selects reason=sold; everything else
-        # keeps the culled default.
+        # so that row's Sold choice carries the BGG hint. Issue #5: every row
+        # offers Sold / Gifted / Lost — there is no "culled" reason.
         game = self.bored.edition.game
         game.bgg_collection_status = Game.BggCollectionStatus.PREV_OWNED
         game.save(update_fields=["bgg_collection_status"])
 
         response = self.get()
-        self.assertContains(response, "hx-vals='{\"reason\": \"sold\"}'", count=1)
         self.assertContains(
             response,
             "Archive Boring Filler as sold? BGG already lists it as previously owned.",
         )
-        self.assertContains(response, "Archive Fine Game as culled?")
+        self.assertContains(response, "Archive Fine Game as sold? It disappears")
+        self.assertNotContains(response, "as culled")
+        self.assertContains(response, "hx-vals='{\"reason\": \"gifted\"}'")
+        self.assertContains(response, "hx-vals='{\"reason\": \"lost\"}'")
+        self.assertNotContains(response, "\"reason\": \"returned\"")
 
     def test_borrowed_copy_is_excluded_from_cull_candidates(self):
         # Issue #43: you can't cull what you don't own.
@@ -8638,10 +8641,15 @@ class CurationArchiveTests(TestCase):
             owner=owner or cls.user, edition=edition, **fields,
         )
 
-    def post(self, data=None, copy=None):
+    def post(self, data=None, copy=None, reason="sold"):
+        # Issue #5: a reason is required; default to sold unless a test
+        # passes its own (or reason=None to omit it).
+        payload = dict(data or {})
+        if reason is not None:
+            payload.setdefault("reason", reason)
         self.client.login(username="kernicek", password="pass")
         return self.client.post(
-            f"/curation/copies/{(copy or self.copy).pk}/archive/", data or {},
+            f"/curation/copies/{(copy or self.copy).pk}/archive/", payload,
         )
 
     def names(self, response):
@@ -8669,14 +8677,28 @@ class CurationArchiveTests(TestCase):
         response = self.post()
         self.assertEqual(response.status_code, 404)
 
-    def test_archive_defaults_to_culled_and_drops_the_row(self):
-        response = self.post()
+    def test_archive_with_a_reason_drops_the_row(self):
+        response = self.post({"reason": "gifted"})
         self.copy.refresh_from_db()
         self.assertEqual(self.copy.archive_status, Copy.ArchiveStatus.ARCHIVED)
-        self.assertEqual(self.copy.archive_reason, Copy.ArchiveReason.CULLED)
+        self.assertEqual(self.copy.archive_reason, Copy.ArchiveReason.GIFTED)
         self.assertEqual(self.copy.archive_date, timezone.localdate())
         self.assertEqual(self.names(response), ["Fine Game"])
         self.assertContains(response, "1 of 1 active copy")
+
+    def test_missing_reason_is_rejected(self):
+        # Issue #5: culling is the decision, so how it left must be given.
+        response = self.post(reason=None)
+        self.assertEqual(response.status_code, 400)
+        self.copy.refresh_from_db()
+        self.assertEqual(self.copy.archive_status, Copy.ArchiveStatus.ACTIVE)
+
+    def test_returned_reason_is_rejected(self):
+        # "returned" belongs to the loan-return flow, not the Cull button.
+        response = self.post({"reason": "returned"})
+        self.assertEqual(response.status_code, 400)
+        self.copy.refresh_from_db()
+        self.assertEqual(self.copy.archive_status, Copy.ArchiveStatus.ACTIVE)
 
     def test_explicit_reason_is_stored(self):
         self.post({"reason": "sold"})
@@ -8842,8 +8864,8 @@ class ArchivedCopiesViewTests(TestCase):
         cls.other = get_user_model().objects.create_user(
             username="pavel", password="pass",
         )
-        cls.culled = cls._archived(
-            "Boring Filler", Copy.ArchiveReason.CULLED,
+        cls.gifted = cls._archived(
+            "Boring Filler", Copy.ArchiveReason.GIFTED,
             datetime.date(2026, 6, 1), excitement="3.0",
             why_might_leave="Never hits the table.",
         )
@@ -8895,7 +8917,7 @@ class ArchivedCopiesViewTests(TestCase):
         self.assertContains(response, "Never hits the table.")
 
     def test_reason_filter(self):
-        response = self.get({"reason": "culled"})
+        response = self.get({"reason": "gifted"})
         self.assertEqual(self.names(response), ["Boring Filler"])
         self.assertContains(response, "1 of 3 archived copies")
 
@@ -8912,7 +8934,9 @@ class ArchivedCopiesViewTests(TestCase):
         # The curation Cull button feeds this shelf end to end.
         active = self._copy("Fresh Cull", excitement="2.0")
         self.client.login(username="kernicek", password="pass")
-        self.client.post(f"/curation/copies/{active.pk}/archive/", {})
+        self.client.post(
+            f"/curation/copies/{active.pk}/archive/", {"reason": "sold"},
+        )
         response = self.get()
         self.assertEqual(self.names(response)[0], "Fresh Cull")
 
