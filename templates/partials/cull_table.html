@@ -126,19 +126,30 @@
                     {# DESIGN §11: Archive is the endpoint of the curation #}
                     {# lifecycle — the row leaves the active views for good. #}
                     {# Prev-owned on BGG means the copy already left the #}
-                    {# collection out there — those rows archive as sold. #}
+                    {# collection out there — Sold is the suggested reason. #}
+                    {# Issue #5: culling is the decision, so the user picks #}
+                    {# how the game actually left. #}
                     <td class="text-end">
-                        <button type="button" class="btn btn-sm btn-outline-danger"
-                                hx-post="{% url 'curation_archive' copy.pk %}"
-                                hx-target="#cull-results" hx-include="#cull-filters"
-                                {% if copy.edition.game.bgg_collection_status == "prev_owned" %}
-                                hx-vals='{"reason": "sold"}'
-                                hx-confirm="Archive {{ copy.edition.game.name }} as sold? BGG already lists it as previously owned. It disappears from active views (the admin can undo)."
-                                {% else %}
-                                hx-confirm="Archive {{ copy.edition.game.name }} as culled? It disappears from active views (the admin can undo)."
-                                {% endif %}>
-                            Cull
-                        </button>
+                        <div class="dropdown">
+                            <button type="button" class="btn btn-sm btn-outline-danger dropdown-toggle"
+                                    data-bs-toggle="dropdown" aria-expanded="false"
+                                    data-bs-popper-config='{"strategy":"fixed"}'>
+                                Cull
+                            </button>
+                            <ul class="dropdown-menu dropdown-menu-end">
+                                {% for value, label in archive_reasons %}
+                                <li>
+                                    <button type="button" class="dropdown-item"
+                                            hx-post="{% url 'curation_archive' copy.pk %}"
+                                            hx-target="#cull-results" hx-include="#cull-filters"
+                                            hx-vals='{"reason": "{{ value }}"}'
+                                            hx-confirm="Archive {{ copy.edition.game.name }} as {{ label|lower }}?{% if value == 'sold' and copy.edition.game.bgg_collection_status == 'prev_owned' %} BGG already lists it as previously owned.{% endif %} It disappears from active views (the admin can undo).">
+                                        {{ label }}{% if value == 'sold' and copy.edition.game.bgg_collection_status == 'prev_owned' %} <span class="text-secondary small">(BGG: previously owned)</span>{% endif %}
+                                    </button>
+                                </li>
+                                {% endfor %}
+                            </ul>
+                        </div>
                     </td>
                 </tr>
                 {% endfor %}
