@@ -37,7 +37,7 @@ from gamekeeper.bgg import (
 from gamekeeper.bgg_sync import (
     IMPORT_ACTION_ARCHIVED, IMPORT_ACTION_COPY, IMPORT_ACTION_PREORDER,
     IMPORT_ACTION_WISHLIST, PUSH_CONFIRM_WINDOW, _status_from_flags,
-    bgg_credentials_error, fetch_plays, group_candidates_by_action,
+    bgg_credentials_error, create_game_from_bgg, fetch_plays, group_candidates_by_action,
     import_action_from_flags, make_bgg_client, push_bgg_fortrade,
     push_bgg_status, push_is_pending, resolve_bgg_credentials, store_plays,
     sync_game,
@@ -5154,7 +5154,7 @@ class PushBggFortradeTests(TestCase):
         client.put_collection_item.assert_not_called()
 
 
-@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password")
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password", BGG_API_TOKEN="")
 class SyncBggTests(TestCase):
     """sync_bgg with the HTTP layer mocked out (no live BGG in tests)."""
 
@@ -6083,7 +6083,7 @@ class SyncNewExpansionsTests(TestCase):
         self.assertIn("seeded 2 baseline expansion(s)", output)  # reported, then rolled back
 
 
-@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password")
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password", BGG_API_TOKEN="")
 class GameBggSyncViewTests(TestCase):
     """Per-game on-demand 'Sync from BGG' button (issue #44): one id-filtered
     collection request (no full-collection download) settles the game, and
@@ -6343,7 +6343,7 @@ EXPANSION_COLLECTION_XML = """<?xml version="1.0" encoding="utf-8"?>
 </items>"""
 
 
-@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password")
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password", BGG_API_TOKEN="")
 class GameAddViewTests(TestCase):
     """Add-game page (issue #55): a BGG id or pasted URL in, a game created
     through the existing sync path out — HTTP layer mocked like the per-game
@@ -6445,7 +6445,7 @@ class GameAddViewTests(TestCase):
     def test_id_not_in_collection_creates_nothing(self):
         self.client.login(username="kernicek", password="pass")
         response, _, _ = self.post_add("207830", collection=EMPTY_COLLECTION_XML)
-        self.assertContains(response, "not in the kernicek BGG collection")
+        self.assertContains(response, "is not in the kernicek BGG collection")
         self.assertEqual(Game.objects.count(), 0)  # orphan deleted
         self.assertEqual(BggLink.objects.count(), 0)
 
@@ -6484,7 +6484,211 @@ class GameAddViewTests(TestCase):
         self.assertEqual(client.get_geekitem.call_count, 2)
 
 
-@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password")
+EMPTY_THING_XML = """<?xml version="1.0" encoding="utf-8"?>
+<items termsofuse="https://boardgamegeek.com/xmlapi/termsofuse"/>"""
+
+
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password",
+                   BGG_API_TOKEN="app-token")
+class BggThingFallbackTests(TestCase):
+    """Issue #57: with an instance BGG_API_TOKEN, add-a-game and re-sync use the
+    token-gated /thing for ids outside the collection, via a token-only client."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = get_user_model().objects.create_user(username="kernicek")
+
+    def run_create(self, bgg_id, *, user=None, collection=EMPTY_COLLECTION_XML,
+                   things=THING_XML, thing_error=None):
+        """create_game_from_bgg with BggClient mocked; the user's client and
+        the token-only thing client are distinct mocks. Returns
+        (result, user_client, thing_client, client_class)."""
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as client_class:
+            user_client, thing_client = mock.MagicMock(), mock.MagicMock()
+            user_client.get_collection.return_value = collection
+            user_client.get_plays.return_value = EMPTY_PLAYS_XML
+            # Used only when /thing yields nothing (the geekitems fallback probe).
+            user_client.get_geekitem.return_value = BASE_GEEKITEM_JSON
+            if thing_error is not None:
+                thing_client.get_things.side_effect = thing_error
+            else:
+                thing_client.get_things.return_value = things
+
+            def build(username, password, token=""):
+                return thing_client if (token and not username) else user_client
+            client_class.side_effect = build
+            result = create_game_from_bgg(bgg_id, user=user)
+        return result, user_client, thing_client, client_class
+
+    def test_game_outside_collection_is_created_from_thing(self):
+        result, user_client, thing_client, _ = self.run_create(207830)
+        self.assertEqual(result.error, "")
+        game = result.game
+        self.assertEqual(game.name, "5-Minute Dungeon")
+        self.assertEqual(game.year_published, 2017)
+        self.assertEqual(game.image_url, "https://cf.geekdo-images.com/large/5md.jpg")
+        self.assertEqual((game.min_players, game.max_players), (2, 5))
+        self.assertEqual((game.min_playtime, game.max_playtime), (5, 30))
+        self.assertEqual(game.bgg_rank, 1500)
+        self.assertEqual(game.bgg_rating, Decimal("7.123"))
+        self.assertEqual(game.weight, Decimal("1.53"))
+        self.assertEqual(game.bgg_collection_status, "")
+        self.assertEqual(
+            list(game.game_tags.values_list("tag__name", flat=True)),
+            ["Cooperative Game"],
+        )
+        self.assertEqual(game.designers.count(), 1)
+        self.assertTrue(result.sync.thing_refreshed)
+        thing_client.get_things.assert_called_once_with([207830])
+        user_client.get_geekitem.assert_not_called()
+
+    def test_expansion_type_and_links_come_from_thing(self):
+        base = Game.objects.create(name="Base")
+        BggLink.objects.create(game=base, bgg_id=207830, is_primary=True)
+        result, user_client, _, _ = self.run_create(228552)
+        game = result.game
+        self.assertEqual(game.type, Game.Type.EXPANSION)
+        self.assertEqual(list(game.expands.all()), [base])
+        user_client.get_geekitem.assert_not_called()
+
+    def test_stored_password_user_still_reaches_thing(self):
+        membership = self.user.membership
+        membership.bgg_username = "kernicek_bgg"
+        membership.set_bgg_password("own-pw")
+        membership.save()
+        result, _, thing_client, client_class = self.run_create(
+            207830, user=self.user,
+        )
+        self.assertEqual(result.error, "")
+        self.assertEqual(result.game.weight, Decimal("1.53"))
+        thing_client.get_things.assert_called_once_with([207830])
+        # Collection reads stay under the user's own password login (no token)…
+        client_class.assert_any_call("kernicek_bgg", "own-pw", token="")
+        # …and /thing uses the token-only client.
+        client_class.assert_any_call("", "", token="app-token")
+
+    def test_unknown_id_reports_not_found_on_bgg(self):
+        result, _, _, _ = self.run_create(999, things=EMPTY_THING_XML)
+        self.assertIsNone(result.game)
+        self.assertIn("wasn't found on BGG", result.error)
+        self.assertEqual(Game.objects.count(), 0)
+
+    def test_thing_failure_outside_collection_fails_with_reason(self):
+        result, _, _, _ = self.run_create(
+            207830, thing_error=BggAuthError("401 Unauthorized"),
+        )
+        self.assertIsNone(result.game)
+        self.assertIn("not in the kernicek BGG collection", result.error)
+        self.assertIn("lookup failed", result.error)
+        self.assertEqual(Game.objects.count(), 0)
+
+    def test_thing_failure_inside_collection_degrades_with_note(self):
+        result, _, _, _ = self.run_create(
+            207830, collection=COLLECTION_XML,
+            thing_error=BggAuthError("401 Unauthorized"),
+        )
+        self.assertEqual(result.error, "")
+        self.assertIsNotNone(result.game)
+        self.assertIn("/thing unavailable", result.sync.thing_note)
+        self.assertIsNone(result.game.weight)
+
+    @override_settings(BGG_API_TOKEN="")
+    def test_tokenless_error_for_regular_user_says_ask_admin(self):
+        result, _, thing_client, client_class = self.run_create(207830)
+        self.assertIsNone(result.game)
+        self.assertIn("needs a BGG API token", result.error)
+        self.assertIn("ask the site admin", result.error)
+        self.assertNotIn("BGG_API_TOKEN", result.error)
+        thing_client.get_things.assert_not_called()
+        self.assertEqual(Game.objects.count(), 0)
+
+    @override_settings(BGG_API_TOKEN="")
+    def test_tokenless_error_for_superuser_says_how_to_configure(self):
+        admin = get_user_model().objects.create_superuser(
+            username="root", password="pass",
+        )
+        result, _, _, _ = self.run_create(207830, user=admin)
+        self.assertIn("set BGG_API_TOKEN in .env", result.error)
+
+    def test_resync_of_non_collection_game_refreshes_from_thing(self):
+        result, *_ = self.run_create(207830)
+        game = result.game
+        Game.objects.filter(pk=game.pk).update(weight=Decimal("1.00"))
+        game.refresh_from_db()
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as client_class:
+            user_client, thing_client = mock.MagicMock(), mock.MagicMock()
+            user_client.get_collection.return_value = EMPTY_COLLECTION_XML
+            user_client.get_plays.return_value = EMPTY_PLAYS_XML
+            thing_client.get_things.return_value = THING_XML
+            client_class.side_effect = (
+                lambda u, p, token="": thing_client if (token and not u) else user_client
+            )
+            sync = sync_game(game)
+        game.refresh_from_db()
+        self.assertTrue(sync.ok)
+        self.assertTrue(sync.not_in_collection)
+        self.assertTrue(sync.thing_refreshed)
+        self.assertEqual(game.weight, Decimal("1.53"))
+        self.assertEqual(game.bgg_name, "5-Minute Dungeon")
+
+    @override_settings(BGG_API_TOKEN="")
+    def test_tokenless_resync_of_non_collection_game_keeps_data(self):
+        game = Game.objects.create(name="Kept", bgg_name="Kept", weight=Decimal("2.50"))
+        BggLink.objects.create(game=game, bgg_id=207830, is_primary=True)
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as client_class:
+            client = client_class.return_value
+            client.get_collection.return_value = EMPTY_COLLECTION_XML
+            client.get_plays.return_value = EMPTY_PLAYS_XML
+            sync = sync_game(game)
+        game.refresh_from_db()
+        self.assertTrue(sync.ok)
+        self.assertTrue(sync.not_in_collection)
+        self.assertFalse(sync.thing_refreshed)
+        self.assertEqual(game.bgg_name, "Kept")
+        self.assertEqual(game.weight, Decimal("2.50"))
+
+    def test_in_collection_resync_with_token_adds_weight_and_thing_wins(self):
+        game = Game.objects.create(name="X")
+        BggLink.objects.create(game=game, bgg_id=207830, is_primary=True)
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as client_class:
+            user_client, thing_client = mock.MagicMock(), mock.MagicMock()
+            user_client.get_collection.return_value = COLLECTION_XML
+            user_client.get_plays.return_value = EMPTY_PLAYS_XML
+            thing_client.get_things.return_value = THING_XML
+            client_class.side_effect = (
+                lambda u, p, token="": thing_client if (token and not u) else user_client
+            )
+            sync = sync_game(game)
+        game.refresh_from_db()
+        self.assertTrue(sync.ok)
+        self.assertFalse(sync.not_in_collection)
+        self.assertEqual(game.weight, Decimal("1.53"))
+        self.assertEqual(game.bgg_rating, Decimal("7.123"))
+
+    def test_bulk_thing_pass_uses_token_client_for_password_user(self):
+        user = self.user
+        membership = user.membership
+        membership.set_bgg_password("own-pw")
+        membership.save()
+        game = Game.objects.create(name="X")
+        BggLink.objects.create(game=game, bgg_id=207830, is_primary=True)
+        out = StringIO()
+        with mock.patch("gamekeeper.bgg_sync.BggClient") as client_class:
+            user_client, thing_client = mock.MagicMock(), mock.MagicMock()
+            user_client.get_collection.return_value = EMPTY_COLLECTION_XML
+            user_client.get_plays.return_value = EMPTY_PLAYS_XML
+            thing_client.get_things.return_value = THING_XML
+            client_class.side_effect = (
+                lambda u, p, token="": thing_client if (token and not u) else user_client
+            )
+            call_command("sync_bgg", user="kernicek", stdout=out)
+        thing_client.get_things.assert_called()
+        user_client.get_things.assert_not_called()
+        game.refresh_from_db()
+        self.assertEqual(game.weight, Decimal("1.53"))
+
+
+@override_settings(BGG_USERNAME="kernicek", BGG_PASSWORD="test-password", BGG_API_TOKEN="")
 class BggImportViewTests(TestCase):
     """Bulk collection import (issue #81): status-filtered preview, then the
     confirmed rows run through the single-game create path with ONE login —

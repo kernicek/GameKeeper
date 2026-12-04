@@ -31,7 +31,7 @@ from django.utils import timezone
 from gamekeeper.bgg import (
     BggAuthError, BggClient, BggError, parse_collection,
     parse_collection_error, parse_collection_status_flags, parse_geekitem,
-    parse_plays, parse_plays_error,
+    parse_plays, parse_plays_error, parse_things,
 )
 from gamekeeper.models import (
     BggLink, BggSyncDiff, Copy, Designer, Edition, Game, GameTag, Play,
@@ -137,6 +137,52 @@ def make_bgg_client(user=None):
     return BggClient(username, password, token=token)
 
 
+def make_bgg_thing_client():
+    """A token-only BggClient for the token-gated /thing endpoint (issue #57),
+    or None when no instance BGG_API_TOKEN is set. Instance-wide on purpose:
+    resolve_bgg_credentials drops the token for users with their own stored
+    password (so collection/plays stay under their account), but /thing ignores
+    session cookies and only accepts the registered-app token."""
+    token = getattr(settings, "BGG_API_TOKEN", "")
+    if not token:
+        return None
+    return BggClient("", "", token=token)
+
+
+# parse_things keys that are not Game fields — handled separately from the
+# scalar write (apply_bgg_fields asserts it only sees BGG_SYNCED_FIELDS).
+NON_THING_KEYS = ("expands_bgg_ids", "mechanics", "designers")
+
+
+def split_thing(item):
+    """(scalar_fields, extras) for one parse_things item."""
+    scalars = {k: v for k, v in item.items() if k not in NON_THING_KEYS}
+    extras = {k: item.get(k, ()) for k in NON_THING_KEYS}
+    return scalars, extras
+
+
+def fetch_thing(bgg_id):
+    """NETWORK phase for one game's /thing item (issue #57). Returns
+    (item_or_None, note, available): `available` is True when /thing answered
+    (item None then means BGG has no such id); False when no token is set or the
+    call failed — `note` then explains a failure (blank when simply token-less).
+    Never raises."""
+    client = make_bgg_thing_client()
+    if client is None:
+        return None, "", False
+    try:
+        client.login()
+        item = parse_things(client.get_things([bgg_id])).get(bgg_id)
+    except BggAuthError as error:
+        return None, f"BGG /thing unavailable (token rejected?): {error}", False
+    except (BggError, requests.RequestException) as error:
+        return None, f"BGG /thing unavailable: {error}", False
+    return item, "", True
+
+
+_UNFETCHED = object()
+
+
 def _status_from_flags(flags):
     """Map an item's status booleans to a stored status (own > preordered >
     prevowned > wishlist); "" when none of the tracked flags are set."""
@@ -156,6 +202,7 @@ FIELD_LABELS = {
     "bgg_numplays": "plays", "bgg_collection_status": "collection status",
     "bgg_wishlist_priority": "wishlist priority",
     "expands": "expansion links",
+    "mechanics": "mechanics", "designers": "designers",
 }
 
 
@@ -274,6 +321,8 @@ class SyncResult:
     changed: list = field(default_factory=list)        # raw field names
     changed_labels: list = field(default_factory=list)  # human labels, deduped
     links_note: str = ""             # geekitems (expansion links) degraded
+    thing_refreshed: bool = False    # /thing data was applied (issue #57)
+    thing_note: str = ""             # /thing configured but unavailable
     plays_synced: int = 0            # plays upserted for this game (§8)
     plays_note: str = ""             # plays history degraded (401 / endpoint down)
     last_synced_at: object = None
@@ -359,17 +408,22 @@ def _store_one_play(game, play, now):
     ])
 
 
-def sync_game(game, *, now=None, client=None, user=None):
+def sync_game(game, *, now=None, client=None, user=None, thing=_UNFETCHED):
     """Refresh one Game's BGG-sourced fields on demand (issue #44).
 
     One id-filtered, status-less collection request settles this game: BGG
     returns its whole <status> element (own/preordered/prevowned/wishlist) plus
     every token-free field (name/year/images/players/playtime/rank/rating/
-    numplays) — no full-collection download. Weight lives only on the token-
-    gated /thing, so it stays blank (the detail page marks it). For expansions,
-    a best-effort call to the unofficial geekitems JSON backfills the expands
-    base links (issue #40) — the token-free source /thing's 401 withholds.
+    numplays) — no full-collection download. When an instance BGG_API_TOKEN is
+    set (issue #57) the token-gated /thing is fetched too (via the token-only
+    client, so it works for users with their own password): it wins on
+    overlapping fields, adds weight/mechanics/designers/expansion links, and
+    refreshes games that are NOT in the collection. Without /thing data, expansion
+    base links come from the best-effort geekitems JSON (issue #40).
     Never raises: failures come back on the returned SyncResult.
+
+    `thing` (issue #57): a prefetched fetch_thing() result, so create_game_from_bgg
+    doesn't hit /thing twice.
 
     `client` (issue #81): an already-logged-in BggClient to reuse, so a bulk
     import doesn't log in once per game. The client is transport only — the
@@ -407,11 +461,22 @@ def sync_game(game, *, now=None, client=None, user=None):
         logger.warning("sync_game(%s) failed: %s", bgg_id, error, exc_info=True)
         return result
 
-    # Expansion links live on the anonymous geekitems JSON — only expansions
-    # expand anything, so base games skip the extra call. Best-effort: a
-    # failure of the unofficial endpoint must not fail the sync.
+    if thing is _UNFETCHED:
+        thing = fetch_thing(bgg_id)
+    thing_item, thing_note, _ = thing
+    result.thing_note = thing_note
+    thing_scalars, thing_extras = (
+        split_thing(thing_item) if thing_item is not None else ({}, {})
+    )
+
+    # Expansion links: /thing's inbound links when we have them, else the
+    # anonymous geekitems JSON — only expansions expand anything, so base games
+    # skip the extra call. Best-effort: a failure of the unofficial endpoint
+    # must not fail the sync.
     expands_bgg_ids = ()
-    if game.type == Game.Type.EXPANSION:
+    if thing_item is not None:
+        expands_bgg_ids = tuple(thing_extras["expands_bgg_ids"])
+    elif game.type == Game.Type.EXPANSION:
         try:
             expands_bgg_ids = tuple(
                 parse_geekitem(client.get_geekitem(bgg_id)).get("expands_bgg_ids", ())
@@ -429,6 +494,7 @@ def sync_game(game, *, now=None, client=None, user=None):
             changed.update(apply_bgg_fields(
                 game, {
                     **data,
+                    **thing_scalars,  # /thing wins on overlapping fields
                     "bgg_collection_status": _status_from_flags(item_flags),
                     "bgg_wishlist_priority": item_flags.get("wishlist_priority"),
                 }, now,
@@ -442,13 +508,24 @@ def sync_game(game, *, now=None, client=None, user=None):
             # BGG's export may simply not have caught up yet, so don't wipe
             # our own not-yet-confirmed write.
             result.not_in_collection = True
+            fields = dict(thing_scalars)
             if push_is_pending(game, now):
                 pass
             elif game.bgg_collection_status or game.bgg_wishlist_priority is not None:
-                changed.update(apply_bgg_fields(
-                    game, {"bgg_collection_status": "",
-                           "bgg_wishlist_priority": None}, now,
-                ))
+                fields.update({"bgg_collection_status": "",
+                               "bgg_wishlist_priority": None})
+            if fields:
+                changed.update(apply_bgg_fields(game, fields, now))
+                applied = True
+
+        if thing_item is not None:
+            result.thing_refreshed = True
+            if sum(sync_mechanic_tags(game, thing_extras["mechanics"])):
+                changed.add("mechanics")
+            if sum(sync_designers(game, thing_extras["designers"])):
+                changed.add("designers")
+            if not applied and changed:
+                apply_bgg_fields(game, {}, now)
                 applied = True
 
         if expands_bgg_ids and link_expansion_bases(
@@ -492,6 +569,27 @@ class CreateResult:
     sync: object = None      # the underlying SyncResult on success
 
 
+def _not_creatable_error(bgg_id, collection_username, user, *,
+                         thing_available, thing_note):
+    """Why an id outside the collection can't be added (issue #57)."""
+    if thing_available:
+        return f"BGG id {bgg_id} wasn't found on BGG."
+    prefix = f"BGG id {bgg_id} is not in the {collection_username} BGG collection"
+    if thing_note:
+        return f"{prefix}, and the BGG lookup failed: {thing_note}"
+    how = (
+        "set BGG_API_TOKEN in .env (register an app at "
+        "boardgamegeek.com/applications)"
+        if getattr(user, "is_superuser", False)
+        else "ask the site admin to set one up"
+    )
+    return (
+        f"{prefix}. Adding games outside your collection needs a BGG API "
+        f"token on this server — {how}, or add the game to your BGG "
+        "collection first."
+    )
+
+
 def create_game_from_bgg(bgg_id, *, now=None, client=None, user=None):
     """Create a Game (plus primary BggLink) from a bare BGG id — issue #55,
     the creation counterpart of sync_game.
@@ -500,10 +598,10 @@ def create_game_from_bgg(bgg_id, *, now=None, client=None, user=None):
     field; curated data stays blank, and only the curated `name` is seeded
     from the fetched bgg_name. An id linked to ANY existing game (primary or
     alternate) returns that game instead of duplicating — bgg_id is only
-    unique per game, so this lookup is the sole guard. A failed or empty sync
-    deletes the just-created game (the collection payload is the sole
-    token-free data source, so an id outside the BGG collection has nothing
-    to populate from) — no nameless orphans. Never raises.
+    unique per game, so this lookup is the sole guard. With an instance
+    BGG_API_TOKEN (issue #57) /thing populates ids outside the collection;
+    without one the collection payload is the sole data source. A failed or
+    empty sync deletes the just-created game — no nameless orphans. Never raises.
 
     `client` (issue #81): an already-logged-in BggClient to reuse — the bulk
     import calls this once per selected item, and N logins for one import
@@ -519,32 +617,40 @@ def create_game_from_bgg(bgg_id, *, now=None, client=None, user=None):
         result.existing = link.game
         return result
 
+    # /thing first (issue #57): with an instance token it serves ANY id, not
+    # just collection items, and its inbound expansion links type the game.
+    thing = fetch_thing(bgg_id)
+    thing_item, thing_note, thing_available = thing
+
     # Base or expansion? The collection payload never says, and sync_game only
-    # chases base links for games already typed as expansions — so probe the
-    # anonymous geekitems JSON once, before creation. Best-effort like the
-    # sync's own geekitems call: on failure the game defaults to base
-    # (curable by hand plus a re-sync).
+    # chases base links for games already typed as expansions — so without
+    # /thing data probe the anonymous geekitems JSON once, before creation.
+    # Best-effort like the sync's own geekitems call: on failure the game
+    # defaults to base (curable by hand plus a re-sync).
     game_type = Game.Type.BASE
-    # A locally-built client stays anonymous (the probe needs no login) and is
-    # NOT handed to sync_game — only a caller-provided client is logged in.
-    probe_client = client or BggClient("", "")
-    try:
-        if parse_geekitem(probe_client.get_geekitem(bgg_id))["expands_bgg_ids"]:
+    if thing_item is not None:
+        if thing_item["expands_bgg_ids"]:
             game_type = Game.Type.EXPANSION
-    except (BggError, requests.RequestException):
-        pass
+    else:
+        # A locally-built client stays anonymous (the probe needs no login) and
+        # is NOT handed to sync_game — only a caller-provided client is logged in.
+        probe_client = client or BggClient("", "")
+        try:
+            if parse_geekitem(probe_client.get_geekitem(bgg_id))["expands_bgg_ids"]:
+                game_type = Game.Type.EXPANSION
+        except (BggError, requests.RequestException):
+            pass
 
     game = Game.objects.create(name="", type=game_type)
     BggLink.objects.create(game=game, bgg_id=bgg_id, is_primary=True)
 
-    sync = sync_game(game, now=now, client=client, user=user)
-    if not sync.ok or sync.not_in_collection:
+    sync = sync_game(game, now=now, client=client, user=user, thing=thing)
+    if not sync.ok or (sync.not_in_collection and thing_item is None):
         game.delete()
         collection_username, _, _ = resolve_bgg_credentials(user)
-        result.error = sync.error or (
-            f"BGG id {bgg_id} is not in the "
-            f"{collection_username} BGG collection — "
-            "nothing to create it from."
+        result.error = sync.error or _not_creatable_error(
+            bgg_id, collection_username, user,
+            thing_available=thing_available, thing_note=thing_note,
         )
         return result
 

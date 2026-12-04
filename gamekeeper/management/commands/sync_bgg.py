@@ -68,7 +68,7 @@ from gamekeeper.bgg import (
 from gamekeeper.bgg_sync import (
     BGG_SYNCED_FIELDS, COLLECTION_STATUSES, apply_bgg_fields,
     bgg_credentials_error, clear_push_failure, fetch_plays,
-    link_expansion_bases, make_bgg_client, push_is_pending, store_plays,
+    link_expansion_bases, make_bgg_client, make_bgg_thing_client, push_is_pending, store_plays,
     sync_designers, sync_mechanic_tags,
 )
 from gamekeeper.models import BggLink, BggSyncDiff, Copy, Game, Product
@@ -362,6 +362,16 @@ class Command(BaseCommand):
         app Bearer token configured this means a genuine auth failure, not
         the token being absent (§15)."""
         thing_data = {}
+        # Token-only client (issue #57): a per-user password login drops the
+        # token from `client`, which would 401 here.
+        thing_client = make_bgg_thing_client()
+        if thing_client is not None:
+            try:
+                thing_client.login()
+            except BggAuthError as error:
+                self.things_blocked = str(error)
+                return thing_data
+            client = thing_client
         batches = [
             bgg_ids[i:i + THING_BATCH_SIZE]
             for i in range(0, len(bgg_ids), THING_BATCH_SIZE)

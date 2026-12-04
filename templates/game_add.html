@@ -27,7 +27,7 @@
                                value="{{ value|default:'' }}" required autofocus
                                placeholder="207830 or https://boardgamegeek.com/boardgame/207830/…">
                         <div class="form-text">
-                            Name, year, stats and cover are fetched from BGG;
+                            Name, year, stats and cover are fetched from BGG (games outside your collection need the server's BGG API token);
                             curation starts empty. An id already in the
                             collection opens its game instead. Or
                             <a href="{% url 'bgg_import' %}">import your whole

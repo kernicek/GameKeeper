@@ -9,12 +9,15 @@
     <div class="text-warning-emphasis small">
         No primary BGG link on this game — nothing to sync. Add one in the admin first.
     </div>
-    {% elif sync.not_in_collection and not sync.changed %}
+    {% elif sync.not_in_collection and not sync.thing_refreshed and not sync.changed %}
     <div class="text-warning-emphasis small">
         Not found in your BGG collection — nothing to update.
     </div>
     {% else %}
     <div class="text-success small">
+        {% if sync.not_in_collection and sync.thing_refreshed %}
+        Not in your BGG collection — game data refreshed from BGG.
+        {% endif %}
         {% if sync.changed_labels %}
         &check; Synced — updated {{ sync.changed_labels|join:", " }}.
         {% else %}
@@ -24,6 +27,9 @@
         <a href="{% url 'game_detail' game.pk %}">Reload to see the new values.</a>
         {% endif %}
     </div>
+    {% endif %}
+    {% if sync.thing_note %}
+    <div class="text-secondary small">{{ sync.thing_note }}</div>
     {% endif %}
     {% if sync.links_note %}
     <div class="text-secondary small">{{ sync.links_note }}</div>
