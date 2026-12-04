@@ -1754,6 +1754,70 @@ def _product_edit_context(product, **extra):
     }
 
 
+def _owned_product(request, pk):
+    return get_object_or_404(
+        Product.objects.select_related("wave__purchase", "game"),
+        pk=pk, wave__purchase__owner=request.user,
+    )
+
+
+@login_required
+def product_bgg_search(request, pk):
+    """Issue #59: HTMX results list for the item page's inline BGG import.
+    A numeric id or boardgamegeek.com URL short-circuits to one row without
+    touching BGG; otherwise a >=3 char query runs a BGG name search."""
+    product = _owned_product(request, pk)
+    q = request.GET.get("q", "").strip()
+    results, error = [], ""
+    bgg_id = int(q) if q.isdigit() else extract_bgg_id(q)
+    if bgg_id:
+        results = [{"bgg_id": bgg_id, "name": f"BGG #{bgg_id}", "year": None,
+                    "type": ""}]
+    elif len(q) >= 3:
+        results, error = bgg_sync.search_bgg(q, user=request.user)
+    local = set(BggLink.objects.filter(
+        bgg_id__in=[r["bgg_id"] for r in results],
+    ).values_list("bgg_id", flat=True))
+    for row in results:
+        row["in_library"] = row["bgg_id"] in local
+    return render(request, "partials/bgg_search_results.html", {
+        "product": product, "results": results,
+        "error": error, "searched": bool(bgg_id or len(q) >= 3),
+    })
+
+
+@login_required
+@require_POST
+def product_bgg_import(request, pk):
+    """Issue #59: create (or find) the Game for a BGG id and re-render the
+    item page's Game select with it selected. The product is NOT saved — the
+    rest of the form is untouched client-side; the user still hits Save."""
+    product = _owned_product(request, pk)
+    raw = request.POST.get("bgg_id", "").strip()
+    game, message, error = None, "", ""
+    if not raw.isdigit():
+        error = "Missing BGG id."
+    else:
+        result = bgg_sync.create_game_from_bgg(int(raw), user=request.user)
+        if result.existing is not None:
+            game = result.existing
+            message = f"{game.name} was already in your library — selected."
+        elif result.error:
+            error = result.error
+        else:
+            game = result.game
+            message = f"Imported {game.name} from BGG — selected."
+    # On failure keep whatever the user had selected (posted via hx-include).
+    current = request.POST.get("game", "")
+    selected = game.pk if game is not None else (
+        int(current) if current.isdigit() else product.game_id)
+    form = ProductForm(instance=product, initial={"game": selected})
+    return render(request, "partials/product_game_select.html", {
+        "product_form": form, "product": product,
+        "message": message, "error": error,
+    })
+
+
 @login_required
 def product_detail(request, pk):
     """Read-only item page (issue #38): what a wave line-item is, with links

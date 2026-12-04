@@ -1,0 +1,27 @@
+{# Issue #59: results of the inline BGG name search / id lookup. #}
+{% if error %}
+<div class="text-danger">{{ error }}</div>
+{% elif results %}
+<ul class="list-unstyled mb-0">
+    {% for row in results %}
+    <li class="d-flex justify-content-between align-items-center py-1 border-bottom">
+        <span>
+            {{ row.name }}{% if row.year %} <span class="text-secondary">({{ row.year }})</span>{% endif %}
+            {% if row.type == "boardgameexpansion" %}<span class="badge text-bg-secondary">expansion</span>{% endif %}
+            {% if row.in_library %}<span class="badge text-bg-success">in library</span>{% endif %}
+        </span>
+        <button type="button" class="btn btn-sm btn-outline-primary"
+                hx-post="{% url 'product_bgg_import' product.pk %}"
+                hx-vals='{"bgg_id": {{ row.bgg_id }}}'
+                hx-include="#id_game"
+                hx-target="#product-game-field" hx-swap="outerHTML">
+            {% if row.in_library %}Select{% else %}Import{% endif %}
+        </button>
+    </li>
+    {% endfor %}
+</ul>
+{% elif searched %}
+<div class="text-secondary">No matches on BGG.</div>
+{% else %}
+<div class="text-secondary">Type at least 3 characters.</div>
+{% endif %}

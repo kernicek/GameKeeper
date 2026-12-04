@@ -1,0 +1,11 @@
+{# Issue #59: the item page's Game select. Also the HTMX response of #}
+{# product_bgg_import, which swaps this wrapper (outerHTML) with the #}
+{# imported game selected — the rest of the form is left as typed. #}
+<div id="product-game-field">
+    {{ product_form.game }}
+    {% if product_form.game.errors %}
+    <div class="form-text text-danger">{{ product_form.game.errors.0 }}</div>
+    {% endif %}
+    {% if message %}<div class="form-text text-success">{{ message }}</div>{% endif %}
+    {% if error %}<div class="alert alert-danger py-1 px-2 mt-2 mb-0 small">{{ error }}</div>{% endif %}
+</div>
