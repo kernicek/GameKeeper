@@ -1533,6 +1533,7 @@ def _purchase_rows(purchases):
     """Per-purchase summary lines for the browse table: wave progress, the
     soonest ETA still on the way and the derived fulfilled flag (§6)."""
     rows = []
+    today = timezone.localdate()
     for purchase in purchases:
         waves = list(purchase.waves.all())
         incoming = [w for w in waves if w.status not in Wave.TERMINAL_STATUSES]
@@ -1553,8 +1554,18 @@ def _purchase_rows(purchases):
                 Purchase.Status.PLACEHOLDER, Purchase.Status.PASSED,
             ),
             # The PM close date only matters while a decision/delivery pends —
-            # not once fulfilled or passed (#36).
-            "hide_close_date": fulfilled or purchase.status == Purchase.Status.PASSED,
+            # not once fulfilled or passed (#36), nor once the PM is filled
+            # out and already closed (#62, matches the dashboard PM card).
+            "hide_close_date": (
+                fulfilled
+                or purchase.status == Purchase.Status.PASSED
+                or bool(
+                    purchase.pledge_manager_status
+                    == Purchase.PledgeManagerStatus.FILLED_OUT
+                    and purchase.pledge_manager_close_date
+                    and purchase.pledge_manager_close_date < today
+                )
+            ),
         })
     rows.sort(key=lambda row: (
         # Settled (done) purchases sink below the active ones (#36).
